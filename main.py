@@ -8,7 +8,8 @@ import reports
 from telegram import Update
 from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, MessageHandler, filters
 from dotenv import load_dotenv
-from ultralytics import YOLO
+import detector
+import uuid
 import random
 import messages
 
@@ -25,9 +26,18 @@ logging.basicConfig(
 # Silence httpx (telegram polling) logs
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
-# Global variable to store the group chat ID
-# In a production app, this should be stored in the database
+# Global variable to store the group chat ID.
+# Persisted in the settings table so scheduled reports survive restarts;
+# loaded in main() after init_db().
 GROUP_CHAT_ID = None
+
+def _remember_group_chat(chat_id):
+    global GROUP_CHAT_ID
+    GROUP_CHAT_ID = chat_id
+    try:
+        database.set_setting('group_chat_id', chat_id)
+    except Exception:
+        logging.exception("Could not persist group chat id")
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = (
@@ -44,9 +54,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     await update.message.reply_text(msg, parse_mode='Markdown')
 
-# Load model (globally to cache it)
-# yolov8n.pt is small (6MB)
-model = YOLO('yolov8n.pt')
 
 async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     global GROUP_CHAT_ID
@@ -55,30 +62,27 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     # Store group ID if this is a group
     if update.effective_chat.type in ['group', 'supergroup']:
-        GROUP_CHAT_ID = chat_id
+        _remember_group_chat(chat_id)
         
     full_name = user.full_name
     
     # --- Person Detection Start ---
-    # Download photo
-    photo_file = await update.message.photo[-1].get_file()
-    file_path = f"temp_{user.id}.jpg"
-    await photo_file.download_to_drive(file_path)
-    
-    # Run Inference
-    # Run in thread to avoid blocking event loop
-    results = await asyncio.to_thread(model, file_path, verbose=False)
-    
-    # Count persons (class 0)
-    person_count = 0
-    for r in results:
-        for cls in r.boxes.cls:
-            if int(cls) == 0:
-                person_count += 1
-                
-    # Cleanup
-    if os.path.exists(file_path):
-        os.remove(file_path)
+    # Download photo to a unique temp file (concurrent photos must not collide)
+    file_path = f"temp_{user.id}_{uuid.uuid4().hex}.jpg"
+    person_count = None
+    try:
+        photo_file = await update.message.photo[-1].get_file()
+        await photo_file.download_to_drive(file_path)
+
+        # Run inference in a thread to avoid blocking the event loop.
+        # Same yolov8n weights and thresholds as before, via ONNX Runtime.
+        person_count = await asyncio.to_thread(detector.count_persons, file_path)
+    except Exception:
+        # Never let a detection failure block attendance or the reply.
+        logging.exception("Person detection failed; continuing without count")
+    finally:
+        if os.path.exists(file_path):
+            os.remove(file_path)
     # --- Person Detection End ---
 
     # Register/Update user
@@ -91,8 +95,8 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if status == 'new_submission':
         msg = f"नमस्ते {full_name}, आपकी फोटो मिल गई है! ✅\nशानदार काम! आपकी स्ट्रीक: {streak} 🔥"
         
-        # Warning if people < 5
-        if person_count < 5:
+        # Warning if people < 5 (skipped if detection failed)
+        if person_count is not None and person_count < 5:
             msg += f"\n\n⚠️ *चेतावनी*: फोटो में केवल {person_count} लोग दिखाई दे रहे हैं (कम से कम 5 होने चाहिए)।"
             
         await update.message.reply_text(msg, reply_to_message_id=update.message.id, parse_mode='Markdown')
@@ -330,6 +334,14 @@ async def monthly_report_handler(update: Update, context: ContextTypes.DEFAULT_T
     else:
         await update.message.reply_text("No data found for this period.")
 
+async def prune_old_submissions_job(context: ContextTypes.DEFAULT_TYPE):
+    try:
+        deleted = await asyncio.to_thread(database.prune_old_submissions, 35)
+        if deleted:
+            logging.info(f"Pruned {deleted} submissions older than 35 days")
+    except Exception:
+        logging.exception("Pruning old submissions failed")
+
 def main():
     if not TOKEN:
         print("Error: TELEGRAM_BOT_TOKEN not found in .env file")
@@ -337,6 +349,15 @@ def main():
 
     # Initialize DB
     database.init_db()
+
+    # Restore persisted group chat id so scheduled reports work after restart
+    global GROUP_CHAT_ID
+    try:
+        saved_group_id = database.get_setting('group_chat_id')
+        if saved_group_id:
+            GROUP_CHAT_ID = int(saved_group_id)
+    except Exception:
+        logging.exception("Could not load persisted group chat id")
     
     application = ApplicationBuilder().token(TOKEN).build()
     
@@ -354,9 +375,8 @@ def main():
     
     # Update group ID on any text message too
     async def update_group_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        global GROUP_CHAT_ID
         if update.effective_chat.type in ['group', 'supergroup']:
-            GROUP_CHAT_ID = update.effective_chat.id
+            _remember_group_chat(update.effective_chat.id)
             
     application.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), update_group_id))
 
@@ -366,6 +386,9 @@ def main():
     # Timezone: IST (Asia/Kolkata)
     tz = pytz.timezone('Asia/Kolkata')
     
+    # 3:00 AM IST - Prune submissions older than 35 days
+    job_queue.run_daily(prune_old_submissions_job, time(hour=3, minute=0, tzinfo=tz))
+
     # 8:00 AM IST - Daily Motivation + Activities
     job_queue.run_daily(send_morning_motivation, time(hour=8, minute=0, tzinfo=tz))
 

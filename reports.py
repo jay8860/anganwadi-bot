@@ -1,4 +1,4 @@
-import pandas as pd
+from openpyxl import Workbook
 from datetime import date
 import database
 import os
@@ -19,9 +19,14 @@ def generate_missing_workers_excel():
     if not missing_workers:
         return None
         
-    df = pd.DataFrame(missing_workers)
     filename = f"missing_workers_{today_str}.xlsx"
-    df.to_excel(filename, index=False)
+    wb = Workbook()
+    ws = wb.active
+    ws.title = 'Sheet1'
+    ws.append(['Name', 'Telegram ID'])
+    for worker in missing_workers:
+        ws.append([worker['Name'], worker['Telegram ID']])
+    wb.save(filename)
     return filename
 
 def get_performance_report_text():
@@ -114,13 +119,17 @@ def generate_attendance_register(start_date, end_date):
     if not matrix_data:
         return None
         
-    df = pd.DataFrame(matrix_data)
-    df.sort_values(by='Percentage', ascending=True, inplace=True)
-    
+    matrix_data.sort(key=lambda row: row['Percentage'])
+
     cols = ['Name', 'Percentage', 'Total Present'] + date_columns
-    df = df[cols]
-    
+
     filename = f"attendance_register_anganwadi_{start_str}_to_{end_str}.xlsx"
-    df.to_excel(filename, index=False)
-    
+    wb = Workbook()
+    ws = wb.active
+    ws.title = 'Sheet1'
+    ws.append(cols)
+    for row in matrix_data:
+        ws.append([row[col] for col in cols])
+    wb.save(filename)
+
     return filename

@@ -1,0 +1,9 @@
+.env
+__pycache__/
+*.pyc
+.venv/
+anganwadi.db
+temp_*.jpg
+missing_workers_*.xlsx
+attendance_register_*.xlsx
+yolov8n.onnx

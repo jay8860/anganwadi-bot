@@ -33,8 +33,53 @@ def init_db():
                     FOREIGN KEY(user_id) REFERENCES users(user_id)
                 )''')
 
+    # Settings table (key-value, e.g. persisted group chat id)
+    c.execute('''CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT
+                )''')
+
     conn.commit()
     conn.close()
+
+def get_setting(key, default=None):
+    conn = get_connection()
+    c = conn.cursor()
+    try:
+        c.execute('''CREATE TABLE IF NOT EXISTS settings (
+                        key TEXT PRIMARY KEY,
+                        value TEXT
+                    )''')
+        c.execute("SELECT value FROM settings WHERE key = ?", (key,))
+        row = c.fetchone()
+        return row[0] if row else default
+    finally:
+        conn.close()
+
+def set_setting(key, value):
+    conn = get_connection()
+    c = conn.cursor()
+    try:
+        c.execute('''CREATE TABLE IF NOT EXISTS settings (
+                        key TEXT PRIMARY KEY,
+                        value TEXT
+                    )''')
+        c.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                  (key, str(value)))
+        conn.commit()
+    finally:
+        conn.close()
+
+def prune_old_submissions(days=35):
+    """Delete submission rows older than `days`. Returns rows deleted."""
+    conn = get_connection()
+    c = conn.cursor()
+    cutoff = (date.today() - timedelta(days=days)).isoformat()
+    c.execute("DELETE FROM submissions WHERE date(timestamp) < ?", (cutoff,))
+    deleted = c.rowcount
+    conn.commit()
+    conn.close()
+    return deleted
 
 def add_user_if_not_exists(user_id, full_name):
     conn = get_connection()
